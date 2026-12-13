@@ -2355,12 +2355,23 @@ same local catalog files, checked against their SHA-256 pins before parsing.
 
 ### Checks and decision
 
-A Linux x86-64 smoke test used an isolated Rust build of the example, the application's
-CPU scorer and Candle's XLM-R model with the pinned mmarco files. At five pairs with
-batch size four, the maximum absolute difference from the serial CPU logits was
-0.0000001 at 512 tokens and 0.0000019 with alternating short passages. Both orders
-matched. This exercises padding, truncation and the final partial batch. It provides
-no evidence about Metal speed or accuracy.
+An isolated Rust build on Linux x86-64 compared the example with the app's
+serial CPU scorer using the pinned mmarco weights. The mixed case replaces
+alternating passages with short ones to exercise padding and the last partial
+batch. All four orders matched.
+
+| Pairs | CPU batch | Max absolute logit difference, 512 tokens | Max difference, mixed lengths |
+| ---: | ---: | ---: | ---: |
+| 5 | 4 | 0.0000001 | 0.0000019 |
+| 30 | 8 | 0.0000005 | 0.0000033 |
+
+A timing smoke test on the shared Xeon Platinum 8573C runner used one Rayon
+thread, 5 pairs of 512 tokens, batch size 1 and 20 samples. It reported 6,392 ms
+to load, 5,646 ms p50, 6,900 ms p95 and 1.52 GiB peak process RSS. Another
+CPU job overlapped the run. These numbers only check the measurement path.
+The isolated benchmark passed Clippy targeting `aarch64-apple-darwin` with
+Accelerate and Metal enabled. No Metal execution, live decode or full-corpus
+ranking results were available on this host.
 
 Leave the search path unchanged. On an Apple Silicon Mac, run the
 [device trials](../evals/README.md#reranker-device-trials-adr-064) and record the
