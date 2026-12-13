@@ -98,7 +98,7 @@ impl Options {
 fn experiment(id: &str, o: Options) -> Result<(), Box<dyn std::error::Error>> {
     let models = Path::new(ROOT).join("models");
     let t = Instant::now();
-    let r = TrialReranker::load(&models, id, o.trial, o.pairs, o.tokens)?;
+    let r = TrialReranker::load(&models, id, o.trial, o.tokens)?;
     let load_ms = t.elapsed().as_secs_f64() * 1000.0;
     let query = "Can I distribute modified versions of the program?";
     let words: Vec<_> = include_str!("../../evals/corpus/gpl-3.0.txt")
@@ -130,7 +130,7 @@ fn experiment(id: &str, o: Options) -> Result<(), Box<dyn std::error::Error>> {
         }
         let padded = r.score(query, &mixed, &|| false)?;
         drop(r);
-        let reference = CrossEncoderReranker::load(&models, id)?.with_limits(o.pairs, o.tokens)?;
+        let reference = CrossEncoderReranker::load(&models, id)?.with_max_tokens(o.tokens)?;
         for (label, input, scores) in [("full", &passages, full), ("mixed", &mixed, padded)] {
             let cpu = reference.score(query, input)?;
             let delta = max_delta(&cpu, &scores)?;
@@ -222,7 +222,7 @@ mod scoring_tests {
     #[test]
     fn metal_never_falls_back_to_cpu() {
         let trial = "metal:1".parse().unwrap();
-        let result = TrialReranker::load(Path::new(ROOT), RERANKERS[0], trial, 5, 512);
+        let result = TrialReranker::load(Path::new(ROOT), RERANKERS[0], trial, 512);
         assert!(result.err().unwrap().to_string().contains("bench-metal"));
     }
 
@@ -233,7 +233,7 @@ mod scoring_tests {
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("config.json"), b"{}").unwrap();
         let trial = "cpu:1".parse().unwrap();
-        let err = TrialReranker::load(dir.path(), RERANKERS[0], trial, 5, 512)
+        let err = TrialReranker::load(dir.path(), RERANKERS[0], trial, 512)
             .err()
             .unwrap();
         assert!(matches!(
@@ -247,7 +247,7 @@ mod scoring_tests {
     fn padding_and_partial_batches_match_the_app_and_respect_cancellation() {
         let models = Path::new(ROOT).join("models");
         let id = RERANKERS[0];
-        let r = TrialReranker::load(&models, id, "cpu:2".parse().unwrap(), 5, 64).unwrap();
+        let r = TrialReranker::load(&models, id, "cpu:2".parse().unwrap(), 64).unwrap();
         let query = "How long is the notice period?";
         let passages = [
             "Thirty days.".to_string(),
@@ -257,7 +257,7 @@ mod scoring_tests {
         let scores = r.score(query, &passages, &|| false).unwrap();
         let app = CrossEncoderReranker::load(&models, id)
             .unwrap()
-            .with_limits(5, 64)
+            .with_max_tokens(64)
             .unwrap();
         let reference = app.score(query, &passages).unwrap();
         assert!(max_delta(&reference, &scores).unwrap() < 1e-3);

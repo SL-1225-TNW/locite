@@ -511,7 +511,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                     &Path::new(ROOT).join("models"),
                     &r.id,
                     trial,
-                    r.top_n,
                     r.max_tokens,
                 )?)),
                 None => service.set_reranker(load_reranker(r)?),
@@ -771,7 +770,7 @@ fn typed_latency(
                 let start = Instant::now();
                 (search(), start.elapsed().as_secs_f64() * 1000.0, 0)
             };
-            reranked += usize::from(result?.reranked);
+            reranked += usize::from(result?.0.reranked);
             tokens += generated;
             ms.push(elapsed);
         }

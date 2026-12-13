@@ -47,7 +47,6 @@ pub struct TrialReranker {
     device: Device,
     model: XLMRobertaForSequenceClassification,
     pub tokenizer: Tokenizer,
-    top_n: usize,
     batch: NonZeroUsize,
 }
 
@@ -56,11 +55,10 @@ impl TrialReranker {
         root: &Path,
         id: &str,
         trial: Trial,
-        top_n: usize,
         max_tokens: usize,
     ) -> Result<Self, Box<dyn Error>> {
-        if id != RERANKERS[0] || top_n == 0 || !(8..=MAX_TOKENS).contains(&max_tokens) {
-            return Err("trials require mmarco, a positive top n and 8..=512 tokens".into());
+        if id != RERANKERS[0] || !(8..=MAX_TOKENS).contains(&max_tokens) {
+            return Err("trials require mmarco and 8..=512 tokens".into());
         }
         let device = if trial.metal {
             if !cfg!(feature = "bench-metal") {
@@ -116,7 +114,6 @@ impl TrialReranker {
             device,
             model,
             tokenizer,
-            top_n,
             batch: trial.batch,
         })
     }
@@ -163,11 +160,13 @@ impl Reranker for TrialReranker {
         &self,
         query: &str,
         candidates: &mut Vec<Candidate>,
+        top_n: usize,
         stop: &dyn Fn() -> bool,
     ) -> Result<(), RagError> {
-        let n = candidates.len().min(self.top_n);
+        let n = candidates.len().min(top_n);
         let passages: Vec<String> = candidates[..n]
             .iter()
+            .filter(|c| !c.reranked)
             .map(|c| {
                 let d = &c.detail;
                 format!(
@@ -182,7 +181,7 @@ impl Reranker for TrialReranker {
         if stop() {
             return Err(RagError::RerankStopped);
         }
-        for (c, score) in candidates.iter_mut().zip(scores) {
+        for (c, score) in candidates.iter_mut().filter(|c| !c.reranked).zip(scores) {
             c.score = score;
             c.reranked = true;
         }
