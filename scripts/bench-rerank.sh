@@ -25,20 +25,31 @@ case "${1:-}" in
     cargo build --locked --release --features bench-metal --example eval
     tmp=$(mktemp -d)
     trap 'rm -f "$tmp/reference.json"; rmdir "$tmp"' EXIT
+    status=0
+    run_trial() {
+      # eval exits 3 after measuring a score change. Other failures invalidate the run.
+      local code
+      "$bin/eval" "$@" --trial "$trial" || {
+        code=$?
+        if [[ $code != 3 ]]; then exit "$code"; fi
+        status=$code
+      }
+    }
     check_set() {
       local lang=$1
       shift
       echo "== $lang $trial =="
-      "$bin/eval" "$@" --rerank "$id:5:512" --trial "$trial" --baseline "../evals/baselines/$lang.json"
-      # main has only the top-5 baseline. Compare top 30 with the app's CPU scorer at top 30.
+      run_trial "$@" --rerank "$id:5:512" --baseline "../evals/baselines/$lang.json"
+      # Typed+ includes refinement. Use a fresh single-pass CPU reference for Hybrid top 30.
       "$bin/eval" "$@" --rerank "$id:30:512" --save "$tmp/reference.json"
-      "$bin/eval" "$@" --rerank "$id:30:512" --trial "$trial" --baseline "$tmp/reference.json" --during-generation
+      run_trial "$@" --rerank "$id:30:512" --baseline "$tmp/reference.json" --during-generation
     }
     check_set en
     check_set ko --model multilingual-e5-small ../evals/ko/queries.jsonl ../evals/ko/corpus ../evals/corpus
     for lang in ja zh; do
       check_set "$lang" --model multilingual-e5-small "../evals/$lang/queries.jsonl" ../evals/ja/corpus ../evals/zh/corpus
     done
+    exit "$status"
     ;;
   *)
     echo "usage: bash scripts/bench-rerank.sh timing | eval <cpu:1|metal:8>" >&2

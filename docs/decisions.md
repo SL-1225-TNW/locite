@@ -2365,10 +2365,6 @@ batch. All four orders matched.
 | 5 | 4 | 0.0000001 | 0.0000019 |
 | 30 | 8 | 0.0000005 | 0.0000033 |
 
-A timing smoke test on the shared Xeon Platinum 8573C runner used one Rayon
-thread, 5 pairs of 512 tokens, batch size 1 and 20 samples. It reported 6,392 ms
-to load, 5,646 ms p50, 6,900 ms p95 and 1.52 GiB peak process RSS. Another
-CPU job overlapped the run. These numbers only check the measurement path.
 The isolated benchmark passed Clippy targeting `aarch64-apple-darwin` with
 Accelerate and Metal enabled. No Metal execution, live decode or full-corpus
 ranking results were available on this host.

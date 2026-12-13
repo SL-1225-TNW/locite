@@ -75,6 +75,12 @@ caffeinate -i bash scripts/bench-rerank.sh eval metal:8
 For each language, `eval --trial` with `--baseline` requires the exact reranked
 mode, embedding model, query IDs and per-query nDCG@10 (tolerance 1e-9).
 The script uses the checked-in top-5 scores and a fresh CPU top-30 reference.
+Trials list both gains and drops by query ID. If any score changes beyond the
+tolerance, the script finishes both depths, the generation measurements and
+all four languages before exiting with status 3. Missing references, mismatched
+query sets and execution errors still stop the run immediately. Run `--typed`
+separately from `--trial`.
+
 The ordinary Hybrid run measures complete search without a deadline. The
 additional `--during-generation` run times `search_typed` with its actual
 deadline, first idle and then during local decode of a fixed synthetic prompt.
