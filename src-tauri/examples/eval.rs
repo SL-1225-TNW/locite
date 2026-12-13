@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Retrieval eval:
 //! `cargo run --example eval -- [--model <id>] [--rerank <id>[:<top n>[:<max tokens>]]]...
+//! [--trial cpu:<batch>|metal:<batch>] [--during-generation]
 //! [--fusion <spec>]... [--save <out.json>] [--baseline <in.json>] [<queries.jsonl> <corpus_dir>...]`.
 //! Defaults to `evals/queries.jsonl` over `evals/corpus` and the first catalog embedding model
 //! (run `scripts/fetch-models.sh` first). Indexes every corpus dir into a throwaway encrypted
@@ -18,6 +19,8 @@
 //! `--typed` adds, for each `--rerank`, the path of a search as the user types: `search_typed`,
 //! then `refine`. Its scores are those of the final order. It prints the latency of both steps,
 //! and of a typed search after a pause, without and with a `refine` that a keystroke stopped.
+//! `--trial` runs the example-only batched scorer and requires exact per-query agreement
+//! when a baseline is supplied. `--during-generation` adds idle and busy typed latencies.
 //! `--answer` also asks the local answer model (`models/Phi-4-mini-instruct/`) every query
 //! over Hybrid search with the first `--rerank`, as the app does, and prints how often it
 //! answers, cites a relevant file, or refuses, with latency. `--seed <n>` samples the answers
@@ -34,6 +37,11 @@ use std::time::Instant;
 
 #[path = "shared/bert_reranker.rs"]
 mod bert_reranker;
+#[path = "shared/during_generation.rs"]
+mod during_generation;
+#[path = "shared/rerank_trial.rs"]
+mod rerank_trial;
+use rerank_trial::{Trial, TrialReranker};
 
 use locite_lib::ingest::chunker::ChunkerConfig;
 use locite_lib::ingest::parser::ParserRegistry;
@@ -108,6 +116,8 @@ struct Rerank {
 struct Args {
     model: String,
     rerank: Vec<Rerank>,
+    trial: Option<Trial>,
+    during_generation: bool,
     fusion: Vec<(String, Fusion)>,
     save: Option<PathBuf>,
     baseline: Option<PathBuf>,
@@ -144,10 +154,12 @@ fn main() {
 
 fn parse_args() -> Result<Args, Box<dyn Error>> {
     const USAGE: &str = "usage: eval [--model <id>] [--rerank <id>[:<top n>[:<max tokens>]]]... \
-                         [--fusion rrf:<k>:<vector weight>|convex:<alpha>|dbsf]... [--save <out.json>] [--baseline <in.json>] [--answer] [--seed <n>] [--neighbors] [--source-tokens <n>] [--renamed] [--typed] [<queries.jsonl> <corpus_dir>...]";
+                         [--trial cpu:1|metal:8] [--during-generation] [--fusion rrf:<k>:<vector weight>|convex:<alpha>|dbsf]... [--save <out.json>] [--baseline <in.json>] [--answer] [--seed <n>] [--neighbors] [--source-tokens <n>] [--renamed] [--typed] [<queries.jsonl> <corpus_dir>...]";
     let mut a = Args {
         model: MODELS[0].id.to_string(),
         rerank: Vec::new(),
+        trial: None,
+        during_generation: false,
         fusion: Vec::new(),
         save: None,
         baseline: None,
@@ -166,6 +178,8 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
         let mut value = || it.next().ok_or(USAGE);
         match arg.as_str() {
             "--model" => a.model = value()?,
+            "--trial" => a.trial = Some(value()?.parse()?),
+            "--during-generation" => a.during_generation = true,
             "--rerank" => {
                 let v = value()?;
                 let mut parts = v.split(':');
@@ -205,6 +219,12 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
             _ if arg.starts_with("--") => return Err(USAGE.into()),
             _ => rest.push(PathBuf::from(arg)),
         }
+    }
+    if a.during_generation && a.trial.is_none() {
+        return Err("--during-generation requires --trial".into());
+    }
+    if a.trial.is_some() && (a.rerank.is_empty() || a.answer || !a.fusion.is_empty()) {
+        return Err("--trial requires --rerank without --answer or --fusion".into());
     }
     match rest.len() {
         0 => {}
@@ -364,6 +384,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         None => None,
     };
 
+    if let Some(trial) = args.trial {
+        println!("reranker trial: {trial:?}");
+        if baseline.as_ref().is_some_and(|b| b.model != args.model) {
+            return Err("trial and baseline use different embedding models".into());
+        }
+    }
     let tmp = tempfile::tempdir()?;
     let db = Db::open(&tmp.path().join("eval.db"), &DbKey::generate()?)?;
     let embedder = Arc::new(CandleEmbedder::load(
@@ -480,7 +506,16 @@ fn run() -> Result<(), Box<dyn Error>> {
             .with_fusion(fusion)
             .with_top_n(rerank.map_or(TOP_N, |r| r.top_n));
         if let Some(r) = rerank {
-            service.set_reranker(load_reranker(r)?);
+            match args.trial {
+                Some(trial) => service.set_reranker(Box::new(TrialReranker::load(
+                    &Path::new(ROOT).join("models"),
+                    &r.id,
+                    trial,
+                    r.top_n,
+                    r.max_tokens,
+                )?)),
+                None => service.set_reranker(load_reranker(r)?),
+            }
         }
         let (mut recall, mut mrr, mut ndcg) = (0.0, 0.0, 0.0);
         let mut by_kind: BTreeMap<Kind, (f64, f64, usize)> = BTreeMap::new();
@@ -512,6 +547,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 ms.push(t.elapsed().as_secs_f64() * 1000.0);
                 r
             };
+            if args.trial.is_some() && rerank.is_some() && !r.reranked && !r.hits.is_empty() {
+                return Err("trial failed and fell back to fusion".into());
+            }
             // A reranked run shows the cross-encoder's top logit: the candidate no-answer signal.
             let top = match rerank {
                 Some(_) => r.hits.first().map_or(f32::NEG_INFINITY, |h| h.score),
@@ -641,6 +679,14 @@ fn run() -> Result<(), Box<dyn Error>> {
         if let Some(old) = base {
             compare(old, &per_query);
         }
+        if args.trial.is_some() && rerank.is_some() {
+            if let Some(b) = &baseline {
+                check_trial(b, &name, &per_query)?;
+            }
+            if args.during_generation {
+                typed_latency(&service, &db, &queries)?;
+            }
+        }
         saved.modes.insert(name, per_query);
     }
     if args.answer {
@@ -688,6 +734,62 @@ fn typing_on_ms(
         }
     }
     Ok((idle, after_refine))
+}
+
+// Do not let the ordinary eval's fallback to plain Hybrid hide a missing reference run.
+fn check_trial(b: &Saved, name: &str, scores: &BTreeMap<String, f64>) -> Result<(), &'static str> {
+    let old = b
+        .modes
+        .get(name)
+        .ok_or("missing exact trial mode in baseline")?;
+    if old.is_empty()
+        || !old.keys().eq(scores.keys())
+        || old.iter().any(|(id, &v)| (v - scores[id]).abs() > 1e-9)
+    {
+        return Err("trial changed per-query nDCG@10 or query coverage");
+    }
+    Ok(())
+}
+
+/// The production deadline can keep the fused order. Report those separately so a
+/// fast timeout never counts as a successful deep rerank.
+fn typed_latency(
+    service: &SearchService,
+    db: &Db,
+    queries: &[Query],
+) -> Result<(), Box<dyn Error>> {
+    let llm = Llama::new(&Path::new(ROOT).join("models"))?;
+    llm.count_tokens("warm up")?;
+    for busy in [false, true] {
+        let mut ms = Vec::new();
+        let (mut reranked, mut tokens) = (0, 0);
+        for q in queries {
+            let search = || service.search_typed(db, &q.query, &SearchFilter::default(), LIMIT);
+            let (result, elapsed, generated) = if busy {
+                during_generation::measure(&llm, search)?
+            } else {
+                let start = Instant::now();
+                (search(), start.elapsed().as_secs_f64() * 1000.0, 0)
+            };
+            reranked += usize::from(result?.reranked);
+            tokens += generated;
+            ms.push(elapsed);
+        }
+        let label = if busy { "during generation" } else { "idle" };
+        println!(
+            "typed {label}: p50 {:.1} ms p95 {:.1} ms reranked {reranked}/{}",
+            percentile(&mut ms, 0.5),
+            percentile(&mut ms, 0.95),
+            ms.len()
+        );
+        if busy {
+            println!(
+                "approximate overlapping decode tokens/s: {:.1}",
+                1000. * tokens as f64 / ms.iter().sum::<f64>()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Loss Rate: the share of queries in both runs whose nDCG@10 dropped, with the drops listed.
@@ -999,4 +1101,26 @@ fn answer_eval(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod trial_tests {
+    use super::*;
+
+    #[test]
+    fn require_the_same_mode_query_ids_and_scores_even_if_the_mean_matches() {
+        let scores = BTreeMap::from([("a".into(), 0.5), ("b".into(), 1.)]);
+        let baseline = Saved {
+            model: String::new(),
+            modes: BTreeMap::from([("Hybrid".into(), scores.clone())]),
+        };
+        assert!(check_trial(&baseline, "Hybrid", &scores).is_ok());
+        assert!(check_trial(&baseline, "Hybrid+rerank", &scores).is_err());
+        let mut changed = scores.clone();
+        changed.remove("a");
+        assert!(check_trial(&baseline, "Hybrid", &changed).is_err());
+        changed.insert("a".into(), 1.);
+        changed.insert("b".into(), 0.5);
+        assert!(check_trial(&baseline, "Hybrid", &changed).is_err());
+    }
 }
